@@ -1,0 +1,450 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Jigsaw</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #23262d;
+               font: 14px system-ui, sans-serif; color: #e8e8e8; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block;
+           touch-action: none; }
+  #bar { position: fixed; top: 8px; left: 8px; max-width: calc(100% - 36px); display: flex;
+         flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 6px 10px;
+         background: rgba(0, 0, 0, .55); border-radius: 8px; }
+  #bar button { font: inherit; padding: 4px 10px; }
+  #bar label { display: flex; gap: 6px; align-items: center; }
+  #count { width: 160px; }
+  #msg { position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+         padding: 24px; text-align: center; font-size: 48px; font-weight: 600;
+         pointer-events: none; text-shadow: 0 2px 12px rgba(0, 0, 0, .6); }
+  #msg.solved { align-items: flex-start; padding-top: 3vh; }
+  #msg.error { font-size: 18px; font-weight: 400; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="bar">
+  <button id="shuffle">Shuffle</button>
+  <label>Pieces <input id="count" type="range" min="0" max="0" value="0"><span id="countLabel"></span></label>
+  <label>Shape <select id="shape"><option value="1">Classic</option><option value="0">Irregular</option></select></label>
+  <button id="imageBtn">Image&hellip;</button><input id="file" type="file" accept="image/*" hidden>
+  <label><input id="sound" type="checkbox" checked>Sound</label>
+  <span id="status"></span>
+</div>
+<div id="msg"></div>
+
+<script src="jigsaw.js"></script>
+<script>
+"use strict";
+
+// ---- Configuration ----------------------------------------------------------
+const BOARD_MAX = 900;       // longest side of the board, in board units
+const MIN_PIECES = 4, MAX_PIECES = 300;
+const DEFAULT_PIECES = 54;   // the slider starts at the choice closest to this
+const CUT_SEED = 42;         // same seed, same cut
+// Piece shapes, as in jigsaw_wasm.h (JW_SHAPE_*): the <select> in the toolbar holds the number.
+const WORLD_FILL = 0.6;      // on a new game the board would cover this fraction of the window
+const PAD = 2;               // margin around each piece sprite, board units
+const TOL_CELLS = 0.2;       // snap distance, in cell sides
+const MAX_SOURCE = 2400;     // longest side, in pixels, of the image kept for drawing
+const SLIDE_MS = 500, FADE_MS = 700; // solved: board slides to the centre, then the picture fades in
+
+// ---- Elements and state -------------------------------------------------------
+const $ = (id) => document.getElementById(id);
+const canvas = $("c"), ctx = canvas.getContext("2d");
+const statusEl = $("status"), msgEl = $("msg"), countEl = $("count"), countLabel = $("countLabel");
+const soundEl = $("sound"), fileEl = $("file"), shapeEl = $("shape");
+
+let M, g, n, tol;
+let source = null;                           // the picture: a canvas
+let board = { w: 0, h: 0 };                  // board size in board units (picture aspect)
+let choices = [];                            // [{ rows, cols, count }] for the slider
+let world = { w: 0, h: 0 };                  // play area, board units; scatter area
+let view = { scale: 1, ox: 0, oy: 0, dpr: 1 }; // screen css px = board units * scale + offset
+let sprites = [], spriteQ = 0;               // one pre-clipped canvas per piece, at spriteQ px/unit
+let drag = null;                             // { piece, id, x, y } while a piece is held
+let reveal = null;                           // { t0, from, to } once solved
+let drawQueued = false;
+
+// ---- wasm heap access: re-read the buffer after every call (memory may grow) ----
+function heapBuffer() {
+  const v = M.HEAPF64 || M.HEAPU32 || M.HEAP8;
+  if (!v) throw new Error("No heap views: build with -sEXPORTED_RUNTIME_METHODS=HEAPF64,HEAPU32");
+  return v.buffer;
+}
+const f64 = (ptr, len) => new Float64Array(heapBuffer(), ptr, len);
+const u32 = (ptr, len) => new Uint32Array(heapBuffer(), ptr, len);
+
+// ---- Sound: synthesized with WebAudio, no files -------------------------------------
+let audio = null, soundOn = true;
+
+function audioCtx() {
+  if (!soundOn) return null;
+  if (!audio) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    try { audio = new AC(); } catch { return null; }
+  }
+  if (audio.state === "suspended") audio.resume(); // needs a user gesture first; pointerdown provides it
+  return audio;
+}
+
+// Gain node on the output with a fast attack and an exponential decay.
+function envelope(a, t, peak, attack, dur) {
+  const gain = a.createGain();
+  gain.gain.setValueAtTime(0.0001, t);
+  gain.gain.exponentialRampToValueAtTime(peak, t + attack);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  gain.connect(a.destination);
+  return gain;
+}
+
+function playSnap() { // a short wooden "tock": falling tone plus a noise click
+  const a = audioCtx(); if (!a) return;
+  const t = a.currentTime;
+  const o = a.createOscillator();
+  o.type = "sine";
+  o.frequency.setValueAtTime(260, t);
+  o.frequency.exponentialRampToValueAtTime(110, t + 0.08);
+  o.connect(envelope(a, t, 0.45, 0.004, 0.11));
+  o.start(t); o.stop(t + 0.12);
+
+  const len = Math.ceil(a.sampleRate * 0.015);
+  const buf = a.createBuffer(1, len, a.sampleRate);
+  const ch = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) ch[i] = (Math.random() * 2 - 1) * (1 - i / len);
+  const src = a.createBufferSource();
+  src.buffer = buf;
+  const band = a.createBiquadFilter();
+  band.type = "bandpass"; band.frequency.value = 2200; band.Q.value = 0.8;
+  src.connect(band); band.connect(envelope(a, t, 0.35, 0.002, 0.03));
+  src.start(t);
+}
+
+function playSolved() { // C major arpeggio, the last note held
+  const a = audioCtx(); if (!a) return;
+  const t = a.currentTime;
+  [523.25, 659.25, 783.99, 1046.5].forEach((freq, i) => {
+    const t0 = t + i * 0.12, last = i === 3;
+    const o = a.createOscillator();
+    o.type = "triangle"; o.frequency.value = freq;
+    o.connect(envelope(a, t0, 0.3, 0.01, last ? 0.6 : 0.3));
+    o.start(t0); o.stop(t0 + (last ? 0.65 : 0.35));
+  });
+}
+
+const sfx = { snap: playSnap, solved: playSolved };
+
+// ---- Pictures -------------------------------------------------------------------------
+function makePlaceholder(w, h, px) {
+  const c = document.createElement("canvas");
+  c.width = w * px; c.height = h * px;
+  const x = c.getContext("2d");
+  x.scale(px, px);
+
+  const sky = x.createLinearGradient(0, 0, 0, h);
+  sky.addColorStop(0, "#27408b"); sky.addColorStop(0.5, "#f7b267"); sky.addColorStop(1, "#3c8d5a");
+  x.fillStyle = sky; x.fillRect(0, 0, w, h);
+
+  let s = 7; // tiny seeded RNG so the picture is the same every time
+  const rnd = () => (s = (s * 1664525 + 1013904223) >>> 0) / 2 ** 32;
+
+  for (let layer = 0; layer < 3; layer++) { // mountain ridges
+    x.fillStyle = ["#7b6fb0", "#4f86a8", "#2f8f83"][layer];
+    x.beginPath(); x.moveTo(0, h);
+    for (let px0 = 0; px0 <= w; px0 += 60) x.lineTo(px0, h * (0.5 + layer * 0.14) - rnd() * 90);
+    x.lineTo(w, h); x.closePath(); x.fill();
+  }
+
+  x.fillStyle = "#fff4c2"; // sun
+  x.beginPath(); x.arc(w * 0.72, h * 0.3, 55, 0, 2 * Math.PI); x.fill();
+
+  for (let i = 0; i < 170; i++) { // soft coloured discs everywhere: every piece gets something unique
+    x.fillStyle = `hsla(${Math.floor(rnd() * 360)}, 75%, 55%, ${0.25 + rnd() * 0.4})`;
+    x.beginPath(); x.arc(rnd() * w, rnd() * h, 8 + rnd() * 55, 0, 2 * Math.PI); x.fill();
+  }
+
+  x.lineWidth = 4; x.strokeStyle = "rgba(255,255,255,.35)"; // diagonal stripes
+  for (let i = -h; i < w; i += 90) { x.beginPath(); x.moveTo(i, h); x.lineTo(i + h, 0); x.stroke(); }
+
+  x.font = "bold 150px system-ui, sans-serif"; x.textAlign = "center"; x.textBaseline = "middle";
+  x.lineWidth = 10; x.strokeStyle = "rgba(0,0,0,.55)"; x.strokeText("JIGSAW", w / 2, h / 2);
+  x.fillStyle = "#ffffff"; x.fillText("JIGSAW", w / 2, h / 2);
+  return c;
+}
+
+const loadImage = (src) => new Promise((resolve, reject) => {
+  const im = new Image();
+  im.onload = () => resolve(im);
+  im.onerror = () => reject(new Error("Could not load the image."));
+  im.src = src;
+});
+
+// Copy into a canvas of at most MAX_SOURCE px: one uniform kind of source, and
+// huge photos do not slow down building the sprites.
+function toCanvas(im) {
+  const iw = im.naturalWidth || im.width, ih = im.naturalHeight || im.height;
+  if (!iw || !ih) throw new Error("The image is empty.");
+  const k = Math.min(1, MAX_SOURCE / Math.max(iw, ih));
+  const c = document.createElement("canvas");
+  c.width = Math.max(1, Math.round(iw * k)); c.height = Math.max(1, Math.round(ih * k));
+  c.getContext("2d").drawImage(im, 0, 0, c.width, c.height);
+  return c;
+}
+
+async function openImage(src, revoke) {
+  try { setSource(toCanvas(await loadImage(src))); }
+  catch (err) { showError(err); }
+  finally { if (revoke) URL.revokeObjectURL(src); }
+}
+const openFile = (file) => openImage(URL.createObjectURL(file), true);
+
+// ---- Piece-count choices ------------------------------------------------------------------
+function boardSize(aspect) {
+  return aspect >= 1 ? { w: BOARD_MAX, h: BOARD_MAX / aspect } : { w: BOARD_MAX * aspect, h: BOARD_MAX };
+}
+
+function setSource(canvasSrc) {
+  const aspect = canvasSrc.width / canvasSrc.height;
+  const k = M._jw_grid_choices(aspect, MIN_PIECES, MAX_PIECES);
+  if (k === 0) throw new Error("This picture's proportions are not supported.");
+  const d = u32(M._jw_grid_choice_data(), 2 * k);
+  const list = [];
+  for (let i = 0; i < k; i++) list.push({ rows: d[2 * i], cols: d[2 * i + 1], count: d[2 * i] * d[2 * i + 1] });
+
+  const want = g ? n : DEFAULT_PIECES; // keep about the same number of pieces
+  let best = 0;
+  for (let i = 1; i < k; i++) if (Math.abs(list[i].count - want) < Math.abs(list[best].count - want)) best = i;
+
+  source = canvasSrc; board = boardSize(aspect); choices = list;
+  countEl.max = k - 1; countEl.value = best;
+  startGame(best);
+}
+
+const choiceLabel = (c) => `${c.count} (${c.rows}\u00d7${c.cols})`;
+
+// ---- Layout -----------------------------------------------------------------------------------
+// New game: the play area is the current window, expressed in board units, with the
+// board at WORLD_FILL of the window. Resizing later only rescales the view.
+function layoutWorld() {
+  const s0 = WORLD_FILL * Math.min(innerWidth / board.w, innerHeight / board.h);
+  world.w = innerWidth / s0;
+  world.h = innerHeight / s0;
+}
+
+function fitView() {
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(innerWidth * dpr);
+  canvas.height = Math.round(innerHeight * dpr);
+  const scale = Math.min(innerWidth / world.w, innerHeight / world.h);
+  view = { scale, dpr, ox: (innerWidth - world.w * scale) / 2, oy: (innerHeight - world.h * scale) / 2 };
+}
+
+// ---- Sprites: each piece clipped out of the image once -------------------------------------
+function buildSprites(q) {
+  sprites = [];
+  const seam = Math.max(0.8, 0.015 * Math.min(M._jw_cell_w(g), M._jw_cell_h(g))); // line width, board units
+  const segs = M._jw_outline_segments();
+  for (let p = 0; p < n; p++) {
+    const d = f64(M._jw_outline(g, p), segs * 8); // cubic Beziers, x0,y0 .. x3,y3 each
+    const path = new Path2D();
+    path.moveTo(d[0], d[1]);
+    for (let k = 0; k < segs; k++)
+      path.bezierCurveTo(d[8 * k + 2], d[8 * k + 3], d[8 * k + 4], d[8 * k + 5], d[8 * k + 6], d[8 * k + 7]);
+    path.closePath();
+
+    const b = f64(M._jw_bounds(g, p), 4); // x0, y0, x1, y1
+    const x = b[0] - PAD, y = b[1] - PAD;
+    const pw = Math.ceil((b[2] - b[0] + 2 * PAD) * q), ph = Math.ceil((b[3] - b[1] + 2 * PAD) * q);
+
+    const c = document.createElement("canvas");
+    c.width = pw; c.height = ph;
+    const s = c.getContext("2d");
+    s.scale(q, q);
+    s.translate(-x, -y);
+    s.save(); s.clip(path); s.drawImage(source, 0, 0, board.w, board.h); s.restore();
+    s.lineJoin = "round"; s.lineWidth = seam; s.strokeStyle = "rgba(0,0,0,.35)"; s.stroke(path);
+
+    sprites.push({ c, x, y, w: pw / q, h: ph / q }); // placed in board units
+  }
+  spriteQ = q;
+}
+
+function ensureSprites() {
+  const q = view.scale * view.dpr; // screen pixels per board unit
+  if (!sprites.length || q > spriteQ * 1.25 || q < spriteQ / 1.25) buildSprites(q);
+}
+
+// ---- Drawing -------------------------------------------------------------------------------------
+const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+const lerp = (a, b, t) => a + (b - a) * t;
+const ease = (t) => t * t * (3 - 2 * t);
+
+function draw() {
+  drawQueued = false;
+  const { scale, ox, oy, dpr } = view;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.setTransform(scale * dpr, 0, 0, scale * dpr, ox * dpr, oy * dpr);
+  ctx.fillStyle = "#2d313a";
+  ctx.fillRect(0, 0, world.w, world.h);
+
+  // Solved: the board slides to the centre, then the whole picture fades in over the pieces.
+  let dx = 0, dy = 0, fade = 0, pos = null;
+  if (reveal) {
+    const t = performance.now() - reveal.t0;
+    const slide = ease(clamp(t / SLIDE_MS, 0, 1));
+    pos = { x: lerp(reveal.from.x, reveal.to.x, slide), y: lerp(reveal.from.y, reveal.to.y, slide) };
+    dx = pos.x - reveal.from.x; dy = pos.y - reveal.from.y;
+    fade = clamp((t - SLIDE_MS) / FADE_MS, 0, 1);
+    if (t < SLIDE_MS + FADE_MS) invalidate();
+  }
+
+  if (fade < 1) { // pieces are hidden once the picture is fully faded in
+    // Both calls first, views second: jw_draw_order may allocate and grow the heap.
+    const orderPtr = M._jw_draw_order(g);
+    const offPtr = M._jw_offsets(g);
+    if (!orderPtr) return;
+    const order = u32(orderPtr, n);
+    const off = f64(offPtr, 2 * n);
+
+    ctx.imageSmoothingQuality = "high";
+    for (let k = 0; k < n; k++) {
+      const p = order[k], s = sprites[p];
+      ctx.drawImage(s.c, s.x + off[2 * p] + dx, s.y + off[2 * p + 1] + dy, s.w, s.h);
+    }
+  }
+  if (pos && fade > 0) {
+    ctx.imageSmoothingQuality = "high";
+    ctx.globalAlpha = fade;
+    ctx.drawImage(source, pos.x, pos.y, board.w, board.h);
+    ctx.globalAlpha = 1;
+  }
+}
+
+function invalidate() {
+  if (!drawQueued) { drawQueued = true; requestAnimationFrame(draw); }
+}
+
+function startReveal() {
+  const o = f64(M._jw_offsets(g), 2 * n); // all pieces share one offset now: the board's top-left
+  reveal = {
+    t0: performance.now(),
+    from: { x: o[0], y: o[1] },
+    to: { x: (world.w - board.w) / 2, y: (world.h - board.h) / 2 },
+  };
+}
+
+function updateStatus() {
+  const solved = M._jw_solved(g) === 1;
+  statusEl.textContent = solved ? "Solved" : `${M._jw_groups(g)} groups left`;
+  msgEl.className = solved ? "solved" : ""; msgEl.textContent = solved ? "Solved!" : "";
+  msgEl.style.display = solved ? "flex" : "none";
+}
+
+function showError(err) {
+  console.error(err);
+  msgEl.className = "error"; msgEl.textContent = String(err && err.message || err);
+  msgEl.style.display = "flex";
+}
+
+// ---- Input ---------------------------------------------------------------------------------------------
+const toWorld = (e) => ({ x: (e.clientX - view.ox) / view.scale, y: (e.clientY - view.oy) / view.scale });
+
+canvas.addEventListener("pointerdown", (e) => {
+  if (!g || drag || M._jw_solved(g) || (e.pointerType === "mouse" && e.button !== 0)) return;
+  audioCtx(); // browsers only let audio start from a user gesture
+  const w = toWorld(e);
+  const p = M._jw_pick(g, w.x, w.y); // -1 if nothing is under the pointer
+  if (p < 0) return;
+  M._jw_raise(g, p);
+  drag = { piece: p, id: e.pointerId, x: clamp(w.x, 0, world.w), y: clamp(w.y, 0, world.h) };
+  canvas.setPointerCapture(e.pointerId);
+  canvas.style.cursor = "grabbing";
+  invalidate();
+});
+
+canvas.addEventListener("pointermove", (e) => {
+  if (!g) return;
+  const w = toWorld(e);
+  if (drag) {
+    if (e.pointerId !== drag.id) return;
+    // The grabbed point cannot leave the play area, so a piece is never lost off-screen.
+    const x = clamp(w.x, 0, world.w), y = clamp(w.y, 0, world.h);
+    M._jw_move(g, drag.piece, x - drag.x, y - drag.y);
+    drag.x = x; drag.y = y;
+    invalidate();
+  } else {
+    canvas.style.cursor = M._jw_pick(g, w.x, w.y) >= 0 ? "grab" : "default";
+  }
+});
+
+function endDrag(e) {
+  if (!drag || e.pointerId !== drag.id) return;
+  const joins = M._jw_drop(g, drag.piece, tol); // snaps and joins when close enough
+  drag = null;
+  canvas.style.cursor = "default";
+  updateStatus();
+  if (M._jw_solved(g) === 1) { startReveal(); sfx.solved(); }
+  else if (joins > 0) sfx.snap();
+  invalidate();
+}
+canvas.addEventListener("pointerup", endDrag);
+canvas.addEventListener("pointercancel", endDrag);
+
+// ---- Game flow ------------------------------------------------------------------------------------------------
+// Fresh layout of the existing puzzle.
+function scatterAgain() {
+  drag = null; reveal = null;
+  layoutWorld();
+  fitView();
+  M._jw_scatter(g, (Math.random() * 2 ** 32) >>> 0, 0, 0, world.w, world.h);
+  ensureSprites();
+  updateStatus();
+  invalidate();
+}
+
+// New puzzle from choices[idx] and the current picture.
+function startGame(idx) {
+  const c = choices[idx];
+  const next = M._jw_new(c.rows, c.cols, board.w, board.h, CUT_SEED, Number(shapeEl.value));
+  if (!next) throw new Error("jw_new failed");
+  if (g) M._jw_free(g);
+  g = next;
+  n = M._jw_piece_count(g);
+  tol = TOL_CELLS * Math.min(M._jw_cell_w(g), M._jw_cell_h(g));
+  sprites = [];
+  countLabel.textContent = choiceLabel(c);
+  scatterAgain();
+}
+
+$("shuffle").addEventListener("click", () => { if (g) scatterAgain(); });
+countEl.addEventListener("input", () => { countLabel.textContent = choiceLabel(choices[Number(countEl.value)]); });
+countEl.addEventListener("change", () => { if (g) startGame(Number(countEl.value)); });
+shapeEl.addEventListener("change", () => { if (g) startGame(Number(countEl.value)); });
+soundEl.addEventListener("change", () => { soundOn = soundEl.checked; });
+$("imageBtn").addEventListener("click", () => fileEl.click());
+fileEl.addEventListener("change", () => { const f = fileEl.files && fileEl.files[0]; if (f) openFile(f); fileEl.value = ""; });
+window.addEventListener("dragover", (e) => e.preventDefault());
+window.addEventListener("drop", (e) => {
+  e.preventDefault();
+  const files = e.dataTransfer ? [...e.dataTransfer.files] : [];
+  const f = files.find((x) => x.type.startsWith("image/"));
+  if (f && M) openFile(f);
+});
+window.addEventListener("resize", () => { if (g) { fitView(); ensureSprites(); invalidate(); } });
+
+async function main() {
+  if (typeof createJigsawModule !== "function")
+    throw new Error("jigsaw.js did not load.\nBuild it with emcc (see build.sh) and serve this folder over http,\ne.g.  python3 -m http.server");
+  M = await createJigsawModule();
+  setSource(makePlaceholder(900, 600, 2));
+  const url = new URLSearchParams(location.search).get("img"); // e.g. index.html?img=photo.jpg
+  if (url) await openImage(url, false);
+}
+
+main().catch(showError);
+</script>
+</body>
+</html>
